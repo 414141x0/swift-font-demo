@@ -6,8 +6,8 @@ let package = Package(
     name: "swift-font-demo",
     platforms: [.macOS("27.0")],
     dependencies: [
-        .package(url: "https://github.com/414141x0/swift-font.git", from: "0.1.0"),
-        .package(url: "https://github.com/414141x0/swift-gpu.git", from: "0.2.0"),
+        .package(url: "https://github.com/414141x0/swift-font.git", .upToNextMinor(from: "0.5.0")),
+        .package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.5.0")),
     ],
     targets: [
         .executableTarget(

@@ -11,21 +11,16 @@ final class StageView: NSView, @MainActor NSTextInputClient {
     var stage: any Stage { didSet { needsFrame = true; home?.invalidateCursorRects(for: self) } }
     private let painter: Painter
     private let screen = CAMetalLayer()
-    private let queue: any MTLCommandQueue
-    /// As many frames as the renderers have memory for.
-    private let slots = DispatchSemaphore(value: 3)
     private var link: CADisplayLink?, blink: Timer?
     private var needsFrame = true
     private let start = ContinuousClock.now
-    private var cpu = 0.0, worst = 0.0, gpu = 0.0, frames = 0, rate = 0, second = ContinuousClock.now
+    private var cpu = 0.0, worst = 0.0, frames = 0, rate = 0, second = ContinuousClock.now
     private var bar: Looks { Looks.shared }
     private let barHeight: Double = 28
 
     init(_ stage: any Stage) throws {
         self.stage = stage
         painter = try Painter()
-        guard let q = painter.gpu.device.makeCommandQueue() else { throw CocoaError(.featureUnsupported) }
-        queue = q
         super.init(frame: NSRect(x: 0, y: 0, width: 980, height: 720))
         screen.device = painter.gpu.device
         screen.pixelFormat = .bgra8Unorm
@@ -75,28 +70,23 @@ final class StageView: NSView, @MainActor NSTextInputClient {
     @objc private func tick() { if needsFrame || stage.isAnimated { draw() } }
 
     private func draw() {
+        // The GPU is behind. The next tick tries again: that is better than a queue of old frames.
+        let gpu = painter.gpu
+        guard gpu.behind < 3 || inLiveResize, let drawable = screen.nextDrawable() else { needsFrame = true; return }
         needsFrame = false
-        slots.wait()
-        guard let drawable = screen.nextDrawable(), let commands = queue.makeCommandBuffer() else { slots.signal(); return }
-        let pass = MTLRenderPassDescriptor(), slots = slots
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.975, green: 0.972, blue: 0.965, alpha: 1)
         var ms = 0.0
         do {
             let draws = try measure { try frame(width: drawable.texture.width, height: drawable.texture.height) }
             ms = draws.ms
-            guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { slots.signal(); return }
-            defer { encoder.endEncoding() }
-            for d in draws.result { try painter.gpu.encode(d, into: encoder) }
+            let target = try gpu.adopt(drawable.texture), isHeld = screen.presentsWithTransaction
+            defer { gpu.release(target) }
+            var commands: (any MTLCommandBuffer)?
+            _ = try gpu.submit { c throws(GPUError) in
+                try c.draw(GPUPass(target: target, clearColor: [0.975, 0.972, 0.965, 1], draws: draws.result))
+                if isHeld { commands = c.buffer } else { c.buffer.present(drawable) }
+            }
+            if let commands { commands.waitUntilScheduled(); drawable.present() }
         } catch { NSLog("frame: \(error)") }
-        commands.addCompletedHandler { [weak self] c in
-            slots.signal()
-            let t = (c.gpuEndTime - c.gpuStartTime) * 1000
-            Task { @MainActor in self?.gpu = t }
-        }
-        if screen.presentsWithTransaction { commands.commit(); commands.waitUntilScheduled(); drawable.present() }
-        else { commands.present(drawable); commands.commit() }
 
         cpu = ms; worst = max(worst, ms); frames += 1
         if ContinuousClock.now - second > .seconds(1) { rate = frames; frames = 0; worst = ms; second = .now }
@@ -112,12 +102,12 @@ final class StageView: NSView, @MainActor NSTextInputClient {
         var style = bar.style(Look(family: "SF Pro", size: 11, color: 6))
         style.features = [FontFeature("tnum")]
         let l = TextLayout(StyledText(status, style), width: .infinity)
-        try painter.draw(l, at: LayoutPoint(x: 14, y: h - barHeight + (barHeight - l.height) / 2)) { self.bar.color($0) }
+        painter.draw(l, at: LayoutPoint(x: 14, y: h - barHeight + (barHeight - l.height) / 2)) { self.bar.color($0) }
         return try painter.finish()
     }
 
     var status: String {
-        "\(stage.isAnimated ? "\(rate) fps   " : "")frame \(short(cpu)) ms, worst \(short(worst))   GPU \(short(gpu)) ms   \(grouped(painter.glyphs)) glyphs   \(stage.notes)"
+        "\(stage.isAnimated ? "\(rate) fps   " : "")frame \(short(cpu)) ms, worst \(short(worst))   GPU \(short(painter.gpu.lastDuration * 1000)) ms   \(grouped(painter.glyphs)) glyphs   \(stage.notes)"
     }
 
     // MARK: - Mouse

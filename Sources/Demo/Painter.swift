@@ -10,10 +10,9 @@ final class Painter {
     /// Its place, its colour, and the radius of its corners.
     private typealias Box = InlineArray<3, SIMD4<Float>>
 
-    var gpu: MetalDevice
+    let gpu: MetalDevice
     private var page: TextRenderer<MetalDevice>, overlay: TextRenderer<MetalDevice>
     private let boxes: GPUPipeline
-    private var ring = GPUFrameBuffer(framesInFlight: 6)
     private var pageBoxes: [Box] = [], overlayBoxes: [Box] = []
     private(set) var width = 0, height = 0
     /// Pixels in a point.
@@ -26,8 +25,8 @@ final class Painter {
         gpu = try MetalDevice()
         var options = GlyphCacheOptions()
         options.pageSize = 2048; options.maximumPages = 8
-        page = try TextRenderer(&gpu, options: options)
-        overlay = try TextRenderer(&gpu)
+        page = try TextRenderer(gpu, options: options)
+        overlay = try TextRenderer(gpu)
         boxes = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.shader, vertex: "box_vertex", fragment: "box_fragment"))
     }
 
@@ -60,16 +59,13 @@ final class Painter {
         var all: [GPUDraw] = []
         func add(_ list: [Box]) throws {
             if list.isEmpty { return }
-            let buffer = try ring.next(list.span.bytes, with: &gpu)
-            var a = GPUArguments()
-            a.append(buffer.address); a.append(SIMD2(Float(width), Float(height)))
-            all.append(GPUDraw(boxes, instanceCount: list.count, arguments: a, buffers: [buffer]))
+            all.append(GPUDraw(boxes, instanceCount: list.count, GPUArguments(try gpu.temporary(list.span), SIMD2(Float(width), Float(height)))))
         }
         glyphs = 0
         try add(pageBoxes)
-        for d in try page.commands(width: width, height: height, with: &gpu) { glyphs += d.instanceCount; all.append(d) }
+        for d in try page.commands(width: width, height: height) { if case .exactly(let n) = d.count { glyphs += n.y }; all.append(d) }
         try add(overlayBoxes)
-        all += try overlay.commands(width: width, height: height, with: &gpu)
+        all += try overlay.commands(width: width, height: height)
         return all
     }
 
