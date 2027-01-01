@@ -3,6 +3,9 @@
 import FontGPU
 import GPU
 import GPUMetal
+import ShaderDialect
+import Shaders
+import ShaderShapes
 import SwiftFont
 
 final class Painter {
@@ -12,7 +15,7 @@ final class Painter {
 
     let gpu: MetalDevice
     private var page: TextRenderer<MetalDevice>, overlay: TextRenderer<MetalDevice>
-    private let boxes: GPUPipeline
+    private let boxes: Boxes.Pipeline
     private var pageBoxes: [Box] = [], overlayBoxes: [Box] = []
     private(set) var width = 0, height = 0
     /// Pixels in a point.
@@ -27,7 +30,7 @@ final class Painter {
         options.pageSize = 2048; options.maximumPages = 8
         page = try TextRenderer(gpu, options: options)
         overlay = try TextRenderer(gpu)
-        boxes = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.shader, vertex: "box_vertex", fragment: "box_fragment"))
+        boxes = try gpu.makePipeline(Boxes.self)
     }
 
     /// Text with more pixels per em is drawn from its outlines.
@@ -59,7 +62,7 @@ final class Painter {
         var all: [GPUDraw] = []
         func add(_ list: [Box]) throws {
             if list.isEmpty { return }
-            all.append(GPUDraw(boxes, instanceCount: list.count, GPUArguments(try gpu.temporary(list.span), SIMD2(Float(width), Float(height)))))
+            all.append(boxes(count: list.count, all: try gpu.temporary(list.span).bound(to: Boxes.Box.self), size: SIMD2(Float(width), Float(height))))
         }
         glyphs = 0
         try add(pageBoxes)
@@ -68,27 +71,22 @@ final class Painter {
         all += try overlay.commands(width: width, height: height)
         return all
     }
+}
 
-    private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Box { float4 frame, color, radius; };
-    struct Arguments { const device Box* boxes; float2 size; };
-    struct Corner { float4 position [[position]]; float2 at; float2 extent [[flat]]; float4 color [[flat]]; float radius [[flat]]; };
+/// Boxes with round corners.
+@Drawing private nonisolated struct Boxes {
+    struct Box: BitwiseCopyable { var frame: SIMD4<Float>, color: SIMD4<Float>, radius: SIMD4<Float> }
+    let all: Reads<Box>, size: float2
 
-    vertex Corner box_vertex(uint v [[vertex_id]], uint i [[instance_id]], constant Arguments& a [[buffer(0)]]) {
-        const device Box& b = a.boxes[i];
-        float2 unit = float2(v & 1, v >> 1), extra = (unit * 2 - 1) * 0.5, p = b.frame.xy + unit * b.frame.zw + extra;
-        Corner c;
-        c.position = float4(p.x / a.size.x * 2 - 1, 1 - p.y / a.size.y * 2, 0, 1);
-        c.extent = b.frame.zw / 2;
-        c.at = (unit - 0.5) * b.frame.zw + extra;
-        c.color = b.color; c.radius = min(b.radius.x, min(c.extent.x, c.extent.y));
-        return c;
+    struct Corner: Varyings {
+        var at = float2(), extent = float2(), color = float4(), radius = float()
+        mutating func visit(_ v: inout VaryingVisitor) { v.straight(&at); v.flat(&extent); v.flat(&color); v.flat(&radius) }
     }
-    fragment float4 box_fragment(Corner c [[stage_in]]) {
-        float2 d = abs(c.at) - c.extent + c.radius;
-        return c.color * saturate(0.5 - (length(max(d, 0)) + min(max(d.x, d.y), 0.0) - c.radius));
+    func corner(_ v: VertexInputs) -> (float4, Corner) {
+        let box = all[v.instance], frame = box.frame, extent = frame.zw / 2
+        // Half a pixel more on each side, for soft edges.
+        let unit = float2(float(v.vertex & 1), float(v.vertex >> 1)) - 0.5, at = unit * frame.zw + unit, p = frame.xy + extent + at
+        return (float4(p.x / size.x * 2 - 1, 1 - p.y / size.y * 2, 0, 1), Corner(at: at, extent: extent, color: box.color, radius: min(box.radius.x, min(extent.x, extent.y))))
     }
-    """
+    func pixel(_ p: FragmentInputs, _ c: Corner) -> float4 { c.color * RoundedBox(extent: c.extent, radius: c.radius, isContinuous: false).edge(at: c.at).coverage() }
 }

@@ -80,12 +80,12 @@ final class StageView: NSView, @MainActor NSTextInputClient {
             ms = draws.ms
             let target = try gpu.adopt(drawable.texture), isHeld = screen.presentsWithTransaction
             defer { gpu.release(target) }
-            var commands: (any MTLCommandBuffer)?
+            var held: MetalFrame?
             _ = try gpu.submit { c throws(GPUError) in
                 try c.draw(GPUPass(target: target, clearColor: [0.975, 0.972, 0.965, 1], draws: draws.result))
-                if isHeld { commands = c.buffer } else { c.buffer.present(drawable) }
+                if isHeld { held = c.hold(drawable) } else { c.present(drawable) }
             }
-            if let commands { commands.waitUntilScheduled(); drawable.present() }
+            held?.present()
         } catch { NSLog("frame: \(error)") }
 
         cpu = ms; worst = max(worst, ms); frames += 1
